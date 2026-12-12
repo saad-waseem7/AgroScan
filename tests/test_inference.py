@@ -21,8 +21,15 @@ from core.inference import (
 def fake(*top: tuple[int, float]) -> Predictor:
     def predict(batch: np.ndarray) -> np.ndarray:
         output = np.zeros((1, len(CLASS_NAMES)), np.float32)
+        selected = {index for index, _ in top}
         for index, score in top:
             output[0, index] = score
+        remaining = 1.0 - float(output.sum())
+        if remaining < -1e-6:
+            raise ValueError("Test probabilities must sum to at most one.")
+        unselected = [index for index in range(len(CLASS_NAMES)) if index not in selected]
+        if unselected:
+            output[0, unselected] = max(0.0, remaining) / len(unselected)
         return output
 
     return predict
@@ -62,15 +69,25 @@ def test_uncertainty_boundary(leaf: np.ndarray, score: float, uncertain: bool) -
     assert Classifier(lambda: fake((0, value))).classify(leaf).is_uncertain is uncertain
 
 
-def test_gate_runs_before_model() -> None:
-    def explode(batch: np.ndarray) -> np.ndarray:
-        raise AssertionError("model must not run")
+def test_gate_runs_before_model_loading() -> None:
+    def explode() -> Predictor:
+        raise AssertionError("model must not load for a rejected image")
 
     with pytest.raises(RejectedImageError):
-        Classifier(lambda: explode).classify(np.zeros((256, 256, 3), np.uint8))
+        Classifier(explode).classify(np.zeros((256, 256, 3), np.uint8))
 
 
-@pytest.mark.parametrize("output", [np.full((1, 38), np.nan), np.zeros((1, 10)), np.zeros((38,))])
+@pytest.mark.parametrize(
+    "output",
+    [
+        np.full((1, 38), np.nan),
+        np.zeros((1, 10)),
+        np.zeros((38,)),
+        np.zeros((1, 38)),
+        np.full((1, 38), 1.0),
+        np.array([[-0.1] + [1.1 / 37] * 37], dtype=np.float32),
+    ],
+)
 def test_invalid_model_output(leaf: np.ndarray, output: np.ndarray) -> None:
     with pytest.raises(ModelUnavailableError):
         Classifier(lambda: lambda batch: output).classify(leaf)
