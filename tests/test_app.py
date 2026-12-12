@@ -16,7 +16,7 @@ from core.inference import CLASS_NAMES, Classifier, ModelUnavailableError, Predi
 
 def scoring(score: float) -> Predictor:
     def predict(batch: np.ndarray) -> np.ndarray:
-        output = np.zeros((1, len(CLASS_NAMES)), np.float32)
+        output = np.full((1, len(CLASS_NAMES)), (1.0 - score) / (len(CLASS_NAMES) - 1), np.float32)
         output[0, CLASS_NAMES.index("Potato___Late_blight")] = score
         return output
 
