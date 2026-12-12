@@ -90,8 +90,9 @@ random generator, so a full copy of the dataset gives a different 1,520 images.
 - **The leaf filter is not a leaf detector.** It accepted 6 of 20 non-leaf sample images
   from `skimage.data` (`astronaut`, `chelsea`, `coffee`, `immunohistochemistry`, `retina`,
   `logo`), which include a portrait, a cat and a cup of coffee.
-- **Scores are not calibrated.** The 0.70 threshold reduces errors but does not stop
-  confident wrong answers.
+- **Scores are not calibrated.** The 0.70 cutoff is a user-interface heuristic, not a
+  validated confidence threshold. It does not establish that a result is correct, and
+  confident wrong answers remain possible.
 - **Training is not reproducible.** The training code, data split and per-class test
   metrics are not in this repository. The
   [Kaggle dataset](https://www.kaggle.com/datasets/vipoooool/new-plant-diseases-dataset)
