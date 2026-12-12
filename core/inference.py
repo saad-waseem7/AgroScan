@@ -147,14 +147,16 @@ class Classifier:
             return self._predictor
 
     def classify(self, image: RGBImage) -> Prediction:
-        predictor = self.load()
         gate = check_leaf(image)
         if not gate.accepted:
             raise RejectedImageError(gate.reason)
 
-        output = predictor(to_model_input(image))
-        if output.shape != (1, len(CLASS_NAMES)) or not np.isfinite(output).all():
-            logger.error("Invalid model output with shape %s", output.shape)
+        output = self.load()(to_model_input(image))
+        valid_shape = output.shape == (1, len(CLASS_NAMES))
+        valid_values = np.isfinite(output).all() and (output >= 0).all() and (output <= 1).all()
+        normalized = valid_shape and np.allclose(output.sum(axis=1), 1.0, atol=1e-3)
+        if not valid_shape or not valid_values or not normalized:
+            logger.error("Invalid model probability output with shape %s", output.shape)
             raise ModelUnavailableError("The model returned an invalid result.")
 
         scores = output[0]
