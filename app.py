@@ -1,360 +1,284 @@
-import os
+"""Gradio user interface for AgroScan."""
 
-os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
-os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
+from __future__ import annotations
+
+import html
+import logging
+import os
+from collections.abc import Sequence
+from pathlib import Path
 
 from dotenv import load_dotenv
 
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 load_dotenv()
 
-import requests
-import gradio as gr
+import gradio as gr  # noqa: E402
+from gradio.data_classes import ImageData  # noqa: E402
 
-from core.inference import predict_disease
+from core import chat  # noqa: E402
+from core.inference import (  # noqa: E402
+    CLASS_NAMES,
+    Classifier,
+    ModelUnavailableError,
+    Prediction,
+    RejectedImageError,
+)
+from core.treatments import load_treatments  # noqa: E402
+from core.vision import InvalidImageError, load_image  # noqa: E402
 
-# ─────────────────────────────────────────────────────────────────────────────
-# GROQ AI CHATBOT
-# ─────────────────────────────────────────────────────────────────────────────
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+logger = logging.getLogger(__name__)
+
+CSS_PATH = Path(__file__).resolve().parent / "assets" / "styles.css"
+
+classifier = Classifier()
+TREATMENTS = load_treatments(CLASS_NAMES)
+
+# (css class, icon, title, Treatment attribute)
+PANELS = (
+    ("bio", "🧫", "Biological Treatments", "biological"),
+    ("org", "🌾", "Organic Treatments", "organic"),
+    ("cul", "🌱", "Cultural Practices", "cultural"),
+)
+SAFETY_NOTE = (
+    "General guidance, not reviewed by an agronomist. Organic products (including "
+    "copper and sulfur) can harm people, plants and pollinators. Follow the product "
+    "label and local rules, and confirm the diagnosis before spraying."
+)
+
+# Outputs: plant, condition, score, three treatment panels, status, diagnosis state.
+AnalysisOutputs = tuple[str, str, str, str, str, str, str, str | None]
 
 
-def chat_with_ai(
-    user_message: str,
-    plant_name: str = None,
-    disease_name: str = None,
-    confidence: float = None,
-) -> dict:
-    """
-    Chatbot endpoint for interactive AI conversation about plant disease.
-    Returns a dict with keys: success, message, error (if applicable).
-    """
-    if not GROQ_API_KEY:
-        return {"success": False, "error": "Groq API key not configured."}
-
-    # Build context if plant info is provided
-    context = ""
-    if plant_name and disease_name:
-        context = (
-            f"Context: User detected a plant as {plant_name} with {disease_name} condition "
-            f"(confidence: {confidence:.1f}%).\n\n"
-        )
-
-    prompt = (
-        f"You are an expert plant pathologist and agricultural advisor. "
-        f"Help the user with sustainable farming and organic treatment advice.\n\n"
-        f"{context}"
-        f"User: {user_message}"
+def panel(css_class: str, icon: str, title: str, items: Sequence[str], placeholder: str) -> str:
+    body = (
+        '<ul class="treatment-list">'
+        + "".join(f"<li>{html.escape(item)}</li>" for item in items)
+        + "</ul>"
+        if items
+        else f'<p class="treatment-placeholder">{html.escape(placeholder)}</p>'
     )
+    return f'<div class="treatment-panel {css_class}"><h4>{icon} {title}</h4>{body}</div>'
 
+
+def empty_outputs(status: str = "", placeholder: str = "No data.") -> AnalysisOutputs:
+    bio, org, cul = (panel(css, icon, title, (), placeholder) for css, icon, title, _ in PANELS)
+    return "", "", "", bio, org, cul, status, None
+
+
+def format_result(prediction: Prediction) -> AnalysisOutputs:
+    best = prediction.best
+    if prediction.is_uncertain:
+        options = "; ".join(
+            f"{c.plant}: {c.condition} ({c.score:.0%})" for c in prediction.candidates
+        )
+        outputs = empty_outputs(
+            f"⚠️ Uncertain result. Closest matches: {options}. Retake the photo with one "
+            "leaf on a plain background in even light.",
+            "Withheld because the diagnosis is uncertain.",
+        )
+        return ("Uncertain", "Uncertain", f"{best.score:.1%}", *outputs[3:])
+
+    treatment = TREATMENTS.get(best.class_name)
+    bio, org, cul = (
+        panel(
+            css,
+            icon,
+            title,
+            getattr(treatment, attribute) if treatment else (),
+            "Recommendations are unavailable. Check the server log.",
+        )
+        for css, icon, title, attribute in PANELS
+    )
+    diagnosis = f"Plant: {best.plant}. Condition: {best.condition}. Model score: {best.score:.1%}."
+    status = f"✅ Analysis complete. {SAFETY_NOTE}"
+    return best.plant, best.condition, f"{best.score:.1%}", bio, org, cul, status, diagnosis
+
+
+def handle_prediction(image_path: str | None) -> AnalysisOutputs:
+    if not image_path:
+        return empty_outputs("❌ No image uploaded.")
     try:
-        payload = {
-            "model": "llama-3.1-8b-instant",
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.7,
-            "max_tokens": 500,
-        }
-
-        response = requests.post(
-            GROQ_API_URL,
-            headers={
-                "Authorization": f"Bearer {GROQ_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=20,
-        )
-
-        if response.status_code != 200:
-            error_detail = response.text if response.text else response.reason
-            return {
-                "success": False,
-                "error": f"API Error ({response.status_code}): {error_detail}",
-            }
-
-        result = response.json()
-        message = result["choices"][0]["message"]["content"].strip()
-        return {"success": True, "message": message}
-
-    except requests.exceptions.Timeout:
-        return {"success": False, "error": "API timeout. Try again."}
-    except Exception as e:
-        return {"success": False, "error": f"Error: {str(e)}"}
+        return format_result(classifier.classify(load_image(image_path)))
+    except (InvalidImageError, RejectedImageError, ModelUnavailableError) as exc:
+        return empty_outputs(f"❌ {exc}")
+    except Exception:
+        logger.exception("Unexpected analysis failure")
+        return empty_outputs("❌ Analysis failed. Check the server log.")
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CUSTOM CSS (loaded from assets/styles.css)
-# ─────────────────────────────────────────────────────────────────────────────
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CSS_PATH = os.path.join(BASE_DIR, "assets", "styles.css")
-
-with open(CSS_PATH, "r", encoding="utf-8") as f:
-    custom_css = f.read()
-
-# State to hold last detection result for chatbot context
-_last_detection = {"plant": None, "disease": None, "confidence": None}
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# ROUTING HANDLERS
-# ─────────────────────────────────────────────────────────────────────────────
-def handle_prediction(image):
-    """Handle prediction and format outputs as HTML treatment panels."""
-    plant_name, disease_name, confidence_str, treatments, error_msg = predict_disease(
-        image
-    )
-
-    empty_bio = '<div class="treatment-panel bio"><h4>🧫 Biological Treatments</h4><p class="treatment-placeholder">No data.</p></div>'
-    empty_org = '<div class="treatment-panel org"><h4>🌾 Organic Treatments</h4><p class="treatment-placeholder">No data.</p></div>'
-    empty_cul = '<div class="treatment-panel cul"><h4>🌱 Cultural Practices</h4><p class="treatment-placeholder">No data.</p></div>'
-
-    if error_msg:
-        return "", "", "", empty_bio, empty_org, empty_cul, error_msg
-
-    _last_detection["plant"] = plant_name
-    _last_detection["disease"] = disease_name
-    _last_detection["confidence"] = confidence_str
-
-    def fmt_html(items, panel_class, icon, title):
-        items_html = (
-            "".join(f"<li>{item}</li>" for item in items)
-            if items
-            else "<li>No recommendations available.</li>"
-        )
-        return (
-            f'<div class="treatment-panel {panel_class}">'
-            f"<h4>{icon} {title}</h4>"
-            f'<ul class="treatment-list">{items_html}</ul>'
-            f"</div>"
-        )
-
-    bio = fmt_html(
-        treatments.get("biological", []), "bio", "🧫", "Biological Treatments"
-    )
-    org = fmt_html(treatments.get("organic", []), "org", "🌾", "Organic Treatments")
-    cul = fmt_html(treatments.get("cultural", []), "cul", "🌱", "Cultural Practices")
-
-    return (
-        plant_name,
-        disease_name,
-        confidence_str,
-        bio,
-        org,
-        cul,
-        "✅ Analysis complete! Check the results above.",
-    )
-
-
-def handle_chat(user_msg, history):
-    """Handle LLM chatbot messages."""
-    if not user_msg.strip():
-        return history, ""
-
-    plant = _last_detection.get("plant")
-    disease = _last_detection.get("disease")
-    confidence = _last_detection.get("confidence")
-
-    # Parse confidence float if available
-    conf_float = None
-    if confidence:
-        try:
-            conf_float = float(confidence.replace("%", ""))
-        except Exception:
-            pass
-
-    result = chat_with_ai(user_msg, plant, disease, conf_float)
-
-    if result.get("success"):
-        reply = result["message"]
-    else:
-        reply = f"⚠️ {result.get('error', 'Unknown error')}"
-
+def handle_chat(
+    question: str, history: list[chat.Message] | None, diagnosis: str | None
+) -> tuple[list[chat.Message], list[chat.Message], str]:
+    """Return (chatbot display, stored history, textbox value)."""
     history = history or []
-    history.append((user_msg, reply))
-    return history, ""
+    if not question.strip():
+        return history, history, ""
+    asked: chat.Message = {"role": "user", "content": question}
+    try:
+        reply = chat.ask(question, history, diagnosis)
+    except chat.ChatError as exc:
+        # Show the error without storing it, and keep the text so it can be resent.
+        error: chat.Message = {"role": "assistant", "content": f"⚠️ {exc}"}
+        return [*history, asked, error], history, question
+    history = [*history, asked, {"role": "assistant", "content": reply}]
+    return history, history, ""
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# GRADIO UI WITH CUSTOM STYLING
-# ─────────────────────────────────────────────────────────────────────────────
-with gr.Blocks(
-    title="🌱 Plant Disease Detector",
-    css=custom_css,
-    theme=gr.themes.Soft(primary_hue="green"),
-) as app:
+def uploaded_path(payload: ImageData | None) -> str | None:
+    """Image preprocessing that hands over the uploaded file without decoding it.
 
-    # ── Header ──────────────────────────────────────────────────────────────
-    gr.HTML("""
-        <div class="header-section">
-            <div style="font-size:3rem; margin-bottom:0.3rem;">🌿</div>
-            <h1>Plant Disease Detector</h1>
-            <p>Upload a photo of your plant leaf and get instant AI-powered disease diagnosis
-               along with sustainable, eco-friendly treatment recommendations.</p>
-        </div>
-    """)
+    Gradio's own version opens the file with Pillow first, so a corrupt upload
+    would fail there and the user would only see a generic "Error" badge.
+    """
+    return None if payload is None else payload.path
 
-    # ── Tabs ────────────────────────────────────────────────────────────────
-    with gr.Tabs(elem_classes="tabs"):
 
-        # ── TAB 1: Analyze ──────────────────────────────────────────────────
-        with gr.Tab("🔬 Analyze Plant"):
+def build_app() -> gr.Blocks:
+    with gr.Blocks(title="🌱 Plant Disease Detector") as app:
+        # Per browser session, so one user never sees another's diagnosis or chat.
+        diagnosis_state = gr.State(None)
+        history_state = gr.State([])
 
-            with gr.Row(equal_height=False):
+        gr.HTML("""
+            <div class="header-section">
+                <div style="font-size:3rem; margin-bottom:0.3rem;">🌿</div>
+                <h1>Plant Disease Detector</h1>
+                <p>Upload a photo of your plant leaf for an AI-assisted disease estimate
+                   and sustainable, eco-friendly treatment suggestions.</p>
+            </div>
+        """)
 
-                # Left: upload
-                with gr.Column(scale=1, min_width=320):
-                    gr.HTML('<p class="section-label">📸 Upload Leaf Image</p>')
-                    image_input = gr.Image(
-                        type="pil",
-                        label="Drop your leaf image here",
-                        elem_classes="upload-section",
-                        height=360,
-                        show_label=False,
-                    )
-                    predict_button = gr.Button(
-                        "🔍 Analyze Plant",
-                        variant="primary",
-                        size="lg",
-                        elem_classes="predict-button",
-                    )
-                    gr.HTML("""
-                        <div style="margin-top:0.8rem; padding:0.8rem 1rem;
-                                    background:#f0fdf4; border-radius:10px;
-                                    font-size:0.88rem; color:#4a4a4a; line-height:1.8;">
-                            <b>✨ Supported formats:</b> JPEG, PNG, WebP<br>
-                            <b>📏 Max file size:</b> 16 MB
-                        </div>
-                    """)
-
-                # Right: detection results
-                with gr.Column(scale=1, min_width=320):
-                    gr.HTML('<p class="section-label">🎯 Detection Results</p>')
-
-                    with gr.Group(elem_classes="result-card"):
-                        plant_output = gr.Textbox(
-                            label="🌿 Plant Name",
-                            interactive=False,
-                            placeholder="Plant type will appear here…",
+        with gr.Tabs(elem_classes="tabs"):
+            with gr.Tab("🔬 Analyze Plant"):
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=1, min_width=320):
+                        gr.HTML('<p class="section-label">📸 Upload Leaf Image</p>')
+                        image_input = gr.Image(
+                            type="filepath",
+                            elem_classes="upload-section",
+                            height=360,
+                            show_label=False,
                         )
-                        disease_output = gr.Textbox(
-                            label="🦠 Disease / Condition",
-                            interactive=False,
-                            placeholder="Disease diagnosis will appear here…",
+                        # Replaced on this instance: subclassing a component makes
+                        # Gradio write a generated .pyi file into the source tree.
+                        image_input.preprocess = uploaded_path
+                        predict_button = gr.Button(
+                            "🔍 Analyze Plant",
+                            variant="primary",
+                            size="lg",
+                            elem_classes="predict-button",
                         )
-                        confidence_output = gr.Textbox(
-                            label="📊 Confidence Score",
-                            interactive=False,
-                            placeholder="Confidence level will appear here…",
-                        )
+                        gr.HTML("""
+                            <div class="upload-help">
+                                <b>✨ Supported formats:</b> JPEG, PNG, WebP<br>
+                                <b>📏 Max file size:</b> 16 MB<br>
+                                <b>Best results:</b> one leaf, plain background, even light
+                            </div>
+                        """)
 
-            # ── Treatment recommendations ─────────────────────────────────
-            gr.HTML(
-                '<p class="section-label" style="margin-top:1.4rem;">💊 Sustainable Treatment Recommendations</p>'
-            )
+                    with gr.Column(scale=1, min_width=320):
+                        gr.HTML('<p class="section-label">🎯 Detection Results</p>')
+                        with gr.Group(elem_classes="result-card"):
+                            plant_output = gr.Textbox(label="🌿 Plant Name", interactive=False)
+                            disease_output = gr.Textbox(
+                                label="🦠 Disease / Condition", interactive=False
+                            )
+                            score_output = gr.Textbox(
+                                label="📊 Model Score (not a probability of being right)",
+                                interactive=False,
+                            )
 
-            with gr.Row():
-                with gr.Column(scale=1):
-                    bio_output = gr.HTML(
-                        value='<div class="treatment-panel bio"><h4>🧫 Biological Treatments</h4>'
-                        '<p class="treatment-placeholder">Run analysis to see recommendations…</p></div>'
-                    )
+                gr.HTML('<p class="section-label">💊 Treatment Recommendations</p>')
+                initial = empty_outputs(placeholder="Run analysis to see recommendations.")
+                with gr.Row():
+                    panel_outputs = [gr.HTML(value=value) for value in initial[3:6]]
+                status_output = gr.Textbox(
+                    label="Status", interactive=False, elem_classes="status-box"
+                )
 
-                with gr.Column(scale=1):
-                    org_output = gr.HTML(
-                        value='<div class="treatment-panel org"><h4>🌾 Organic Treatments</h4>'
-                        '<p class="treatment-placeholder">Run analysis to see recommendations…</p></div>'
-                    )
-
-                with gr.Column(scale=1):
-                    cul_output = gr.HTML(
-                        value='<div class="treatment-panel cul"><h4>🌱 Cultural Practices</h4>'
-                        '<p class="treatment-placeholder">Run analysis to see recommendations…</p></div>'
-                    )
-
-            # Status
-            error_output = gr.Textbox(
-                label="⚠️ Status",
-                interactive=False,
-                elem_classes="status-box",
-                show_label=True,
-            )
-
-            # Wire up button
-            predict_button.click(
-                fn=handle_prediction,
-                inputs=[image_input],
-                outputs=[
+                outputs = [
                     plant_output,
                     disease_output,
-                    confidence_output,
-                    bio_output,
-                    org_output,
-                    cul_output,
-                    error_output,
-                ],
-            )
-
-        # ── TAB 2: AI Chat ──────────────────────────────────────────────────
-        with gr.Tab("🤖 Ask AI Assistant"):
-
-            gr.HTML("""
-                <div class="tip-box">
-                    <b>💡 Tip:</b> Analyze a plant first, then ask follow-up questions here.
-                    The AI will automatically use the detected plant and disease as context.
-                </div>
-            """)
-
-            chatbot = gr.Chatbot(
-                label="Plant Disease Assistant",
-                height=400,
-                elem_classes="chatbot-area",
-            )
-
-            with gr.Row(elem_classes="chat-input-row"):
-                chat_input = gr.Textbox(
-                    placeholder="Ask anything about plant diseases, treatments, prevention…",
-                    label="Your question",
-                    scale=5,
-                    show_label=False,
+                    score_output,
+                    *panel_outputs,
+                    status_output,
+                    diagnosis_state,
+                ]
+                analysis = predict_button.click(
+                    handle_prediction, inputs=image_input, outputs=outputs, concurrency_limit=1
                 )
-                send_btn = gr.Button(
-                    "Send 📤",
-                    variant="primary",
-                    scale=1,
-                    min_width=90,
-                    elem_classes="send-btn",
+                # A new or removed image must not keep, or later receive, old results.
+                image_input.change(lambda: empty_outputs(), outputs=outputs, cancels=[analysis])
+
+            with gr.Tab("🤖 Ask AI Assistant"):
+                gr.HTML("""
+                    <div class="tip-box">
+                        <b>💡 Tip:</b> Analyze a plant first, then ask follow-up questions here.
+                        Questions and the diagnosis text are sent to Groq. Images are not.
+                    </div>
+                """)
+                chatbot = gr.Chatbot(
+                    label="Plant Disease Assistant", height=400, elem_classes="chatbot-area"
                 )
+                with gr.Row(elem_classes="chat-input-row"):
+                    chat_input = gr.Textbox(
+                        placeholder="Ask about plant diseases, treatments, prevention",
+                        show_label=False,
+                        max_length=chat.MAX_QUESTION_CHARS,
+                        scale=5,
+                    )
+                    send_button = gr.Button(
+                        "Send 📤",
+                        variant="primary",
+                        scale=1,
+                        min_width=90,
+                        elem_classes="send-btn",
+                    )
+                gr.Examples(
+                    examples=[
+                        "What causes this disease and how does it spread?",
+                        "Are there any chemical-free alternatives I can use at home?",
+                        "How do I prevent this disease next season?",
+                        "Is this disease contagious to other plants nearby?",
+                    ],
+                    inputs=chat_input,
+                    label="💬 Quick Questions",
+                )
+                reply = gr.on(
+                    [send_button.click, chat_input.submit],
+                    handle_chat,
+                    inputs=[chat_input, history_state, diagnosis_state],
+                    outputs=[chatbot, history_state, chat_input],
+                    concurrency_limit=4,
+                )
+                # The trash icon only empties the display. Drop the stored history too.
+                chatbot.clear(lambda: [], outputs=history_state, cancels=[reply])
 
-            gr.Examples(
-                examples=[
-                    "What causes this disease and how does it spread?",
-                    "Are there any chemical-free alternatives I can use at home?",
-                    "How do I prevent this disease next season?",
-                    "Is this disease contagious to other plants nearby?",
-                ],
-                inputs=chat_input,
-                label="💬 Quick Questions",
-            )
+        gr.HTML("""
+            <div class="app-footer">
+                🌍 <b>Plant Disease Detector</b>: AI and sustainable agriculture<br>
+                <small>Helping farmers and gardeners protect crops with eco-friendly solutions
+                </small>
+            </div>
+        """)
+    return app
 
-            send_btn.click(
-                fn=handle_chat,
-                inputs=[chat_input, chatbot],
-                outputs=[chatbot, chat_input],
-            )
-            chat_input.submit(
-                fn=handle_chat,
-                inputs=[chat_input, chatbot],
-                outputs=[chatbot, chat_input],
-            )
 
-    # ── Footer ──────────────────────────────────────────────────────────────
-    gr.HTML("""
-        <div class="app-footer">
-            🌍 <b>Plant Disease Detector</b> — Powered by AI & Sustainable Agriculture<br>
-            <small>Helping farmers and gardeners protect crops with eco-friendly solutions</small>
-        </div>
-    """)
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    try:
+        classifier.load()
+    except ModelUnavailableError as exc:
+        # The UI still starts and explains the problem on each analysis.
+        logger.error("%s", exc)
+    build_app().queue(max_size=32).launch(
+        css=CSS_PATH.read_text(encoding="utf-8") if CSS_PATH.is_file() else None,
+        theme=gr.themes.Soft(primary_hue="green"),
+        max_file_size="16mb",
+    )
 
 
 if __name__ == "__main__":
-    app.launch()
+    main()

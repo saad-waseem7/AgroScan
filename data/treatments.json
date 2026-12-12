@@ -327,7 +327,6 @@
     ],
     "organic": [
       "Apply copper bactericide at petal fall and every 10 days",
-      "Use oxytetracycline (if organically approved in region)",
       "Spray lime-sulfur during dormant season",
       "Apply compost tea to boost plant immunity"
     ],
@@ -422,7 +421,7 @@
   "Potato___Late_blight": {
     "biological": [
       "Apply Bacillus subtilis before infection periods",
-      "Use copper-based biological treatments",
+      "Use Trichoderma-based biofungicides as a supplementary preventive measure",
       "Introduce beneficial microorganisms to enhance plant resistance"
     ],
     "organic": [
