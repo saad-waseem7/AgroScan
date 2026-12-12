@@ -53,21 +53,24 @@ explains the problem when you press Analyze.
 The saved training history (`models/training_hist.json`) ends at **95.08% validation
 accuracy** and 97.07% training accuracy after 10 epochs.
 
-A check of the app's own pipeline on 1,520 PlantVillage colour images (40 per class):
+A classifier-only check on 1,520 PlantVillage colour images (40 per class), before the
+app's image-quality gate:
 
 | Measure | Result |
 | --- | --- |
-| Accuracy, all images | 95.3% |
+| Classifier accuracy, before the image gate | 95.3% |
 | Same images with nearest-neighbour resizing | 82.6% |
-| Images with a score of at least 0.70 | 90.3% |
-| Accuracy on those images | 98.4% |
-| Leaves rejected by the filter | 0.8% |
+| Images scoring at least 0.70, before the image gate | 90.3% |
+| Accuracy on those images, before the image gate | 98.4% |
+| Images rejected by the leaf filter | 0.8% |
 
 Weakest classes in that sample: Tomato late blight (70%) and Tomato target spot (75%).
 
 **Read these figures narrowly.** The model was trained on a dataset derived from
 PlantVillage, so many sampled images were probably seen in training. This is a consistency
-check, not a held-out test. The leaf filter thresholds were also chosen using this sample.
+check, not a held-out test. These classifier figures include images the app would reject
+before inference. The evaluation script also reports accuracy and score coverage on the
+subset accepted by the leaf filter. The filter thresholds were chosen using this sample.
 
 Reproduce it with any folder that has one subfolder per class:
 
