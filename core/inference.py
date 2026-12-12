@@ -1,30 +1,28 @@
-import os
-import json
-import tempfile
+"""Model loading and disease classification."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
-import tensorflow as tf
+import numpy.typing as npt
 
-from core.vision import is_valid_leaf
+from core.vision import MODEL_SIDE, RGBImage, check_leaf, to_model_input
 
-# ─────────────────────────────────────────────────────────────────────────────
-# MODEL LOADING (GLOBAL - LOAD ONCE)
-# ─────────────────────────────────────────────────────────────────────────────
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODEL_PATH = os.path.join(BASE_DIR, "models", "trained_model.h5")
-TREATMENTS_PATH = os.path.join(BASE_DIR, "data", "treatments.json")
+logger = logging.getLogger(__name__)
 
-model = None
-try:
-    model = tf.keras.models.load_model(MODEL_PATH)
-    print(f"✅ Model loaded from {MODEL_PATH}")
-except Exception as e:
-    print(f"❌ Error loading model: {e}")
+MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "trained_model.h5"
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CLASS NAMES
-# ─────────────────────────────────────────────────────────────────────────────
-CLASS_NAMES = [
+# Below this top score the result is reported as uncertain and no treatment is shown.
+CONFIDENCE_THRESHOLD = 0.70
+TOP_K = 3
+
+# Order is the alphabetical order of the training class folders. Do not reorder.
+CLASS_NAMES: tuple[str, ...] = (
     "Apple___Apple_scab",
     "Apple___Black_rot",
     "Apple___Cedar_apple_rust",
@@ -63,85 +61,107 @@ CLASS_NAMES = [
     "Tomato___Tomato_Yellow_Leaf_Curl_Virus",
     "Tomato___Tomato_mosaic_virus",
     "Tomato___healthy",
-]
+)
 
-# ─────────────────────────────────────────────────────────────────────────────
-# SUSTAINABLE TREATMENTS (loaded from data/treatments.json)
-# ─────────────────────────────────────────────────────────────────────────────
-with open(TREATMENTS_PATH, "r", encoding="utf-8") as f:
-    SUSTAINABLE_TREATMENTS = json.load(f)
+Predictor = Callable[[npt.NDArray[np.float32]], npt.NDArray[np.float32]]
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# PREDICTION FUNCTION
-# ─────────────────────────────────────────────────────────────────────────────
-def predict_disease(image):
-    """
-    Predicts plant disease from image using TensorFlow preprocessing.
-    CRITICAL: Uses the EXACT same preprocessing pipeline as training (0-255 pixel values, NO normalization)
-    Returns: (plant_name, disease_name, confidence_str, treatments_json, error_message)
-    """
-    if model is None:
-        return None, None, None, None, "❌ Model not loaded. Check server logs."
+class ModelUnavailableError(RuntimeError):
+    """The model cannot be used. The message is safe to show to users."""
 
-    if image is None:
-        return None, None, None, None, "❌ No image uploaded."
 
+class RejectedImageError(ValueError):
+    """The leaf filter refused the image. The message is safe to show to users."""
+
+
+@dataclass(frozen=True, slots=True)
+class Candidate:
+    class_name: str
+    plant: str
+    condition: str
+    score: float
+
+
+@dataclass(frozen=True, slots=True)
+class Prediction:
+    candidates: tuple[Candidate, ...]
+
+    @property
+    def best(self) -> Candidate:
+        return self.candidates[0]
+
+    @property
+    def is_uncertain(self) -> bool:
+        return self.best.score < CONFIDENCE_THRESHOLD
+
+
+def display_names(class_name: str) -> tuple[str, str]:
+    """Turn a dataset folder name into readable plant and condition names."""
+    plant, _, condition = class_name.partition("___")
+    # The dataset misspells Huanglongbing. The key stays as is to match the data.
+    condition = condition.replace("Haunglongbing", "Huanglongbing")
+    return plant.replace("_", " ").strip(), condition.replace("_", " ").strip()
+
+
+def load_predictor(path: Path = MODEL_PATH) -> Predictor:
+    """Load the Keras model and verify that its shapes match this application."""
+    if not path.is_file():
+        raise ModelUnavailableError("Model file is missing. See the README setup steps.")
+    with path.open("rb") as handle:
+        if handle.read(40).startswith(b"version https://git-lfs"):
+            raise ModelUnavailableError(
+                "Model file is a Git LFS pointer. Run `git lfs pull` and restart."
+            )
     try:
-        # Convert PIL Image to numpy array for validation
-        img_array = np.array(image)
+        import tensorflow as tf
 
-        # Validate leaf
-        is_valid, validation_message = is_valid_leaf(img_array)
-        if not is_valid:
-            return None, None, None, None, f"❌ {validation_message}"
+        model = tf.keras.models.load_model(path, compile=False)
+    except Exception as exc:  # Keras raises many unrelated types for bad files.
+        logger.exception("Could not load model from %s", path)
+        raise ModelUnavailableError("Model could not be loaded. Check the server log.") from exc
 
-        # ✅ CRITICAL FIX: Use TensorFlow's preprocessing to match training pipeline
-        # Save PIL image to temporary file for TensorFlow compatibility
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp_file:
-            image.save(tmp_file.name)
-            tmp_path = tmp_file.name
+    expected_in = (None, MODEL_SIDE, MODEL_SIDE, 3)
+    expected_out = (None, len(CLASS_NAMES))
+    if tuple(model.input_shape) != expected_in or tuple(model.output_shape) != expected_out:
+        logger.error("Model shapes %s -> %s", model.input_shape, model.output_shape)
+        raise ModelUnavailableError("Model shape does not match this application.")
 
-        try:
-            # Load image using TensorFlow's preprocessing (same as training)
-            img = tf.keras.preprocessing.image.load_img(
-                tmp_path, target_size=(128, 128)
+    def predict(batch: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+        return np.asarray(model(batch, training=False), dtype=np.float32)
+
+    return predict
+
+
+class Classifier:
+    """Loads the model once, on first use, and classifies validated RGB images."""
+
+    def __init__(self, loader: Callable[[], Predictor] = load_predictor) -> None:
+        self._loader = loader
+        self._predictor: Predictor | None = None
+        self._lock = threading.Lock()
+
+    def load(self) -> Predictor:
+        with self._lock:
+            if self._predictor is None:
+                self._predictor = self._loader()
+            return self._predictor
+
+    def classify(self, image: RGBImage) -> Prediction:
+        predictor = self.load()
+        gate = check_leaf(image)
+        if not gate.accepted:
+            raise RejectedImageError(gate.reason)
+
+        output = predictor(to_model_input(image))
+        if output.shape != (1, len(CLASS_NAMES)) or not np.isfinite(output).all():
+            logger.error("Invalid model output with shape %s", output.shape)
+            raise ModelUnavailableError("The model returned an invalid result.")
+
+        scores = output[0]
+        order = np.argsort(scores)[::-1][:TOP_K]
+        return Prediction(
+            tuple(
+                Candidate(CLASS_NAMES[i], *display_names(CLASS_NAMES[i]), float(scores[i]))
+                for i in order
             )
-
-            # Convert to array using TensorFlow's method (same as training)
-            img_array = tf.keras.preprocessing.image.img_to_array(img)
-
-            # ✅ NO NORMALIZATION - Model was trained on 0-255 pixel values
-            # Add batch dimension
-            img_batch = np.expand_dims(img_array, axis=0)
-
-            # Predict
-            predictions = model.predict(img_batch, verbose=0)
-            predicted_class_idx = int(np.argmax(predictions[0]))
-            confidence = float(predictions[0][predicted_class_idx]) * 100
-
-            predicted_class = CLASS_NAMES[predicted_class_idx]
-            parts = predicted_class.split("___")
-            plant_name = parts[0].replace("_", " ") if len(parts) > 0 else "Unknown"
-            disease_name = parts[1].replace("_", " ") if len(parts) > 1 else "Unknown"
-
-            treatments = SUSTAINABLE_TREATMENTS.get(
-                predicted_class,
-                {
-                    "biological": ["No specific treatment available"],
-                    "organic": ["No specific treatment available"],
-                    "cultural": ["No specific treatment available"],
-                },
-            )
-
-            confidence_str = f"{confidence:.2f}%"
-
-            return plant_name, disease_name, confidence_str, treatments, None
-
-        finally:
-            # Clean up temporary file
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-
-    except Exception as e:
-        return None, None, None, None, f"❌ Error: {str(e)}"
+        )

@@ -1,0 +1,22 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = ["model: needs the real model file (git lfs pull)"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+# The UI text uses emoji and symbols on purpose.
+ignore = ["RUF001"]
+
+[tool.mypy]
+strict = true
+warn_unused_ignores = false
+
+[[tool.mypy.overrides]]
+module = ["tensorflow.*", "cv2.*", "gradio.*"]
+ignore_missing_imports = true
+follow_imports = "skip"
