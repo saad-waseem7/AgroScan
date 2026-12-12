@@ -51,14 +51,15 @@ def main() -> None:
     nearest_scores: list[np.ndarray] = []
     batch: list[np.ndarray] = []
     nearest_batch: list[np.ndarray] = []
-    rejected = skipped = 0
+    accepted_images: list[bool] = []
+    skipped = 0
     for index, (path, label) in enumerate(samples):
         try:
             image = load_image(path)
         except InvalidImageError:
             skipped += 1
         else:
-            rejected += not check_leaf(image).accepted
+            accepted_images.append(check_leaf(image).accepted)
             batch.append(to_model_input(image)[0])
             nearest = cv2.resize(image, (MODEL_SIDE, MODEL_SIDE), interpolation=cv2.INTER_NEAREST)
             nearest_batch.append(nearest.astype(np.float32))
@@ -75,16 +76,21 @@ def main() -> None:
     truth = np.array(labels)
     correct = output.argmax(axis=1) == truth
     confident = output.max(axis=1) >= CONFIDENCE_THRESHOLD
+    accepted = np.asarray(accepted_images, dtype=bool)
+    accepted_confident = accepted & confident
 
-    print(f"images evaluated:      {len(truth)} (unreadable: {skipped})")
-    print(f"classes present:       {len(set(labels))} of {len(CLASS_NAMES)}")
-    print(f"accuracy, all:         {correct.mean():.4f}")
+    print(f"images evaluated:                {len(truth)} (unreadable: {skipped})")
+    print(f"classes present:                 {len(set(labels))} of {len(CLASS_NAMES)}")
+    print(f"classifier accuracy, before gate: {correct.mean():.4f}")
     nearest_accuracy = (np.concatenate(nearest_scores).argmax(axis=1) == truth).mean()
-    print(f"with nearest resize:   {nearest_accuracy:.4f} (for comparison, not used by the app)")
-    print(f"coverage at {CONFIDENCE_THRESHOLD:.2f}:      {confident.mean():.4f}")
-    if confident.any():
-        print(f"accuracy when covered: {correct[confident].mean():.4f}")
-    print(f"leaf filter rejected:  {rejected / len(truth):.4f}")
+    print(f"nearest-resize accuracy:         {nearest_accuracy:.4f} (comparison only)")
+    print(f"leaf filter accepted:            {accepted.mean():.4f}")
+    print(f"leaf filter rejected:            {(~accepted).mean():.4f}")
+    if accepted.any():
+        print(f"classifier accuracy, accepted:   {correct[accepted].mean():.4f}")
+        print(f"score coverage, accepted:        {(confident & accepted).sum() / accepted.sum():.4f}")
+    if accepted_confident.any():
+        print(f"accuracy, accepted and covered:  {correct[accepted_confident].mean():.4f}")
     per_class = sorted(
         (float(correct[truth == c].mean()), CLASS_NAMES[c]) for c in sorted(set(labels))
     )
